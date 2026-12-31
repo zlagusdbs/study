@@ -12,9 +12,12 @@
 - Consumer
   - Consumer의 구성요소
 - Consumer Group
+  - Partition과 Consumer의 갯수
+    - 실무 팁
   - Rebalance
     - Rebalance 주의사항
   - Partition Assignment Strategy
+  - Consumer 배포 전략(Recreate, RollingUpdate)
 - Zookeeper
   - KRaft
 - Trouble Shooting
@@ -35,7 +38,7 @@
 ---
 
 # Kafka Cluster
-- Borker들의 집합(보통 Broker는 3개 이상으로 홀수개로 구성하는 것을 추천한다)
+- Broker들의 집합(보통 Broker는 3개 이상으로 구성한다. 홀수개를 추천하는 것은 과반수로 Leader를 선출하는 Zookeeper 또는 KRaft Controller이다)
 - Message 순서보장은 하나의 파티션 내에서만 가능하다.
 ![Kafka Cluster Architecture](../Resource/Architecture%2C%20Kafka/%EC%8A%AC%EB%9D%BC%EC%9D%B4%EB%93%9C1.PNG)
 
@@ -57,24 +60,27 @@ K8S의 Pod이 여러 Node에 나뉘어 뜨는 것처럼, Partition은 여러 Bro
 
 - Kafka는 하나의 파티션 내에서만 메시지 순서를 보장한다.
 - Leader Partition, Follower Partition을 두어 HA를 구성함에 있어, Message의 누락을 방지한다.
-  - Leader Partition: 운영이 되는 Partition
-  - Follower Partition: exclusive broker에 자신의 partition을 복제해둔다.(replication-factor)
+  - Leader Partition: Producer의 쓰기와 Consumer의 읽기를 처리하는 Partition
+  - Follower Partition: Leader Partition과 다른 Broker에서 Leader Partition을 복제한다.
+  - replication-factor: Leader Partition을 포함한 전체 복제본의 갯수. Broker 갯수보다 클 수 없다.
 
 ### Replicas
-복제된 Follower Partition 정보
+Partition의 복제본을 가지고 있는 Broker 목록. Leader Partition의 Broker도 포함한다.
 
 ### ISR(In-Sync Replicas)
-복제된가 잘 된 Follower Partition 정보
+Replicas 중 Leader Partition의 최신 Message까지 복제된 목록. Leader Partition의 Broker도 포함한다.
 
 ### Preferred Leader Election
-Broker가 shutdown 후 재기동 될 때, 파티션 별로 최초 할당된 Leader/Follower Partition 설정을 그대로 유지
+Broker가 shutdown되면 다른 Broker가 Leader Partition을 맡는다. 재기동 된 후, 파티션 별로 최초에 지정된 Leader(Replicas 목록의 첫번째 Broker)로 되돌린다.
 
-- Follwer Partition들은 누구라도 Leader Partition이 될 수 있지만, 단, ISR 내에 있는 Follower Partition들만 가능하다.
-- Leader Partition는 Follower Partition들이 Leader Parititon이 될 수 있는지 지속적인 모니터링을 한다.
-  - 모니터링 시, offset 번호를 비교한다.
+- Follower Partition들은 누구라도 Leader Partition이 될 수 있지만, 단, ISR 내에 있는 Follower Partition들만 가능하다.
+- Leader Partition은 Follower Partition들이 최신 Message까지 복제했는지 지속적인 모니터링을 하며, 뒤처지면 ISR에서 제외한다([replica.lag.time.max.ms](Kafka.md#option)).
 
 ### Unclean Leader Election
-Leader Patition이 shutdown되고, Follower Partition이 Leader Partition으로 승격되어야 할 때, Offset 정보가 완전히 복제된 상태가 아니라면, 묻고 떠블로 갈지를 정하는 설정이다.
+Leader Partition이 shutdown되고, Follower Partition이 Leader Partition으로 승격되어야 할 때, Offset 정보가 완전히 복제된 상태가 아니라면, 묻고 떠블로 갈지를 정하는 설정이다.
+
+- 허용하면 서비스는 계속되지만, 복제되지 않은 Message는 유실된다.
+- 허용하지 않으면(기본) ISR에 있던 Broker가 다시 살아날 때까지, 해당 Partition을 사용할 수 없다.
 
 ### Partition 갯수
 Partition 갯수는 Broker 갯수와 무관하며, Topic 별로 정한다.
@@ -100,23 +106,24 @@ Partition 갯수는 Broker 갯수와 무관하며, Topic 별로 정한다.
 - Kafka Broker 중 하나가 Consumer Group에 대한 Group Coordinator 역할을 맡는다.
 - internal topic(내부적으로 생성되는 토픽)으로 __consumer_offsets 토픽을 갖는다.
 - Consumer의 [ConsumerCoordinator](Kafka.md#consumer)가 보낸 OffsetCommitRequest에 대해 offset을 저장한다.
-  - __consumer_offsets key: topic name & consumer group name: consumer id(ex. sample-topic&consumer-group-01: consumer-1)
+  - __consumer_offsets key: consumer group name, topic name, partition 번호(ex. consumer-group-01, sample-topic, 0)
   - __consumer_offsets value: 마지막 커밋된 offset 정보
+  - Consumer가 아닌 Consumer Group 단위로 저장하기 때문에, 담당 Consumer가 바뀌어도 이어서 처리할 수 있다.
 
 ## Option
 replica.lag.time.max.ms
-- Follower Partition들은 Leader Partition의 정보를 지정된 시간내에 Leader의 메시지를 가져가도록 한다.
+- Follower Partition이 지정된 시간내에 Leader Partition의 최신 Message까지 가져가지 못하면, ISR에서 제외한다. 기본은 30초
 
 min.insync.replicas
-- Topic, Broker의 설정 값으로 Producer가 acks=all로 성공적으로 메시지를 보낼 수 있는 최소한의 ISR Broker 갯수를 의미한다.
-- 즉, Broker가 5개 있는데, 3개만 Follower Partition에 복제가 되었다.. 이때 min.insync.replicas가 3이면 성공이라 본다.
+- Topic, Broker의 설정 값으로 Producer가 acks=all로 성공적으로 메시지를 보낼 수 있는 최소한의 ISR 갯수를 의미한다. Leader Partition도 갯수에 포함하며, 기본은 1이다.
+- 즉, replication-factor=3, min.insync.replicas=2이면, Broker 1개가 shutdown되어도 쓰기가 가능하다. 2개가 shutdown되면 NotEnoughReplicasException이 발생한다.
 
 auto.leader.rebalance.enable
 leader.imbalance.check.interval.seconds
-- Preferred Leader Election 수행 여부 및 수행주기
+- Preferred Leader Election 수행 여부 및 수행주기. 기본은 true, 300초
 
 unclean.leader.election.enable
-- Unclean Leader Election 수행 여부
+- Unclean Leader Election 수행 여부. 기본은 false
 
 
 ## Command
@@ -150,7 +157,7 @@ Topic/Multi Partition 생성
 --------------------------------------
 - Command
   - 특정 topic(topic-sample)을 생성한다.
--- Option
+- Option
   - --partitions
     - multi partition을 만들며, 값으로는 갯수를 기재한다.
 ```
@@ -187,16 +194,18 @@ Topic의 Partition 추가
     - 같은 파티션에 메시지를 묶어서 보내는 방식을 말하며, Record Accumulator의 Batch 가 이에 해당된다.
 
 ## Send(with acks)
-Producer는 Topic의 Leader Broker에게만 메시지를 보낸다.
+Producer는 Leader Partition을 가진 Broker에게만 메시지를 보낸다.
 
 - acks
   - acks 0
     - Producer는 Broker로 부터 수신 확인을 받지 않고, 다음 Message를 전송한다.
     - 단, Send의 누락여부를 알 수 없다.
   - acks 1
-    - Producer는 Broker로 부터 수신 확인을 받으나, Broker가 Leader Broker에서 Follower Broker에게 복제하지 않은 상태로 응답을 받고 다음 Message를 전송한다.
+    - Producer는 Broker로 부터 수신 확인을 받으나, Follower Partition에 복제되었는지는 확인하지 않는다.
+    - 단, 복제되기 전에 Leader Partition의 Broker가 shutdown되면 Message는 유실될 수 있다.
   - acks all(또는 acks -1)
-    - Producer는 Broker로 부터 수신, 복제 확인을 받는고 다음 Message를 전송한다.
+    - Producer는 ISR 전체에 복제되었다는 확인을 받는다. Kafka 3.0 부터 기본값이다.
+    - min.insync.replicas와 함께 설정한다. ISR에 Leader Partition만 남으면, acks 1과 같아지기 때문이다.
 
 ## Idempotent Producer
 Producer가 재시도 하더라도 Message가 중복 저장되지 않고, 순서가 유지되도록 한다.
@@ -298,31 +307,31 @@ public class SimpleProducer {
     - Fetcher는 Linked Queue에서만 데이터를 가져온다는 점을 인지해야 한다.
   - Linked Queue
   - ConsumerNetworkClient
-    - Broker에게 데이터를 요청하며, Broker에 데이터가 없을 시, 데이터를 지속적으로 요청한다
-    - 단, 데이터 요청 주기는 직접 설정하지만, Broker에 데이터가 들어오면 이 설정을 무시하고 데이터를 반환한다.
-  - SubscriptionState: Topic을 구독하여 상태를 관리하다.
+    - Broker에게 데이터를 요청하며, Broker에 데이터가 없을 시, poll(Duration)에 설정한 시간까지 기다린다.
+    - 단, 기다리는 중이라도 데이터가 들어오면 바로 반환한다.
+  - SubscriptionState: 구독중인 Topic, 할당받은 Partition, 읽을 offset의 상태를 관리한다.
   - ConsumerCoordinator
-    - Offset 등 정보를 담은 OffsetCommitRequest을 Broker의 Group Coordinator에게 요청
-    ```text
-    [Consumer]
-    |
-    | -- FindCoordinatorRequest(group.id) -->
-    |
-    [Kafka Broker A]
-    |
-    | <-- FindCoordinatorResponse(coordinator=B) --
-    |
-    | -- JoinGroupRequest --> [Kafka Broker B (Group Coordinator)]
-    |
-    | <-- JoinGroupResponse (with leader info) --
-    |
-    | -- SyncGroupRequest --> (by leader)
-    |
-    | <-- SyncGroupResponse (partition assignments)
-    |
-    | -- HeartbeatRequest (주기적) -->
-    | -- OffsetCommitRequest (커밋 시점) -->
-    ```
+    - Group Coordinator와 통신하며, Consumer Group 참여와 offset commit을 담당한다.
+      ```text
+      Consumer                                   Broker A     Broker B (Group Coordinator)
+         |                                          |                    |
+         | -- FindCoordinatorRequest -------------> |                    |
+         | <- FindCoordinatorResponse (Broker B) -- |                    |
+         |                                                               |
+         | -- JoinGroupRequest ----------------------------------------> |
+         | <- JoinGroupResponse (leader, members) ---------------------- |
+         |                                                               |
+         | -- SyncGroupRequest ----------------------------------------> |
+         | <- SyncGroupResponse (assigned partitions) ------------------ |
+         |                                                               |
+         | -- HeartbeatRequest ----------------------------------------> |
+         | -- OffsetCommitRequest -------------------------------------> |
+      ```
+      - FindCoordinator: 아무 Broker(Broker A)에게 Group Coordinator가 누구인지 물어본다. 이후에는 Group Coordinator(Broker B)와 통신한다.
+      - JoinGroup: 모든 Consumer가 Consumer Group에 참여를 요청한다. Group Coordinator는 Consumer 중 하나를 Leader로 정하고, Leader에게만 전체 Consumer 목록을 보낸다.
+      - SyncGroup: Leader Consumer는 Partition 할당 결과를 담아서, 나머지 Consumer는 빈 상태로 요청한다. 모든 Consumer는 자신에게 할당된 Partition을 응답받는다.
+      - Heartbeat: 주기적으로 보낸다.
+      - OffsetCommit: commit 시점에 보낸다.
     - Consumer의 Manual Commit의 Sync, Async
       - Sync
         ```text
@@ -330,26 +339,32 @@ public class SimpleProducer {
         ```
       - Async
         ```text
-        1차 poll() -> 처리.. -> 1차 poll()의 commit -> 실패 -> 2차 poll()
-                                                         └-> 1차 poll()의 commit 재시도
+        1차 poll() -> 처리.. -> 1차 poll()의 commit 요청 -> (응답을 기다리지 않음) 2차 poll() -> 처리.. -> 2차 poll()의 commit 요청
+                                      └-> 실패 -> 재시도하지 않고 callback으로 전달
         ```
+        - 재시도하지 않는 이유: 늦게 재시도한 1차 commit이 2차 commit을 덮어쓰면, offset이 뒤로 돌아가기 때문이다.
+        - 1차 commit이 실패해도 2차 commit이 성공하면, 1차의 offset도 포함된다.
+        - 보통 평소에는 Async로 하고, 종료하기 전에는 Sync로 한다.
   - Heart Beat Thread: 별도의 쓰레드로 Broker에게 Heart Beat을 보내 건재함?!을 알린다.
 
-- 모든 Consumer들은 단 하나의 [Consumer-Group](Kafka.md#consumer-group)에 소속되어야 하며, Consumer-Group은 1개 이상의 Consumer를 가질 수 있다.
+- subscribe()를 사용하는 Consumer는 단 하나의 [Consumer-Group](Kafka.md#consumer-group)에 소속되어야 하며, Consumer-Group은 1개 이상의 Consumer를 가질 수 있다.
 
 ## Option
 auto.offset.reset
-- Consumer가 Topic에 처음 접속하여, Message를 가져올 때 offset설정이 없다. 이때 가장 먼저 들어온 offset(earliest)을 가져올지, 가장 마지막으로 들어온 offset부터 가져올지 설정하는 옵션
+- Consumer Group이 커밋한 offset이 없거나, 커밋한 offset의 Message가 이미 삭제되었을 때, 어디서부터 읽을지 설정하는 옵션. 커밋한 offset이 있으면 사용되지 않는다.
+  - latest(기본): 접속한 이후에 들어오는 Message부터 읽는다. 이전에 쌓인 Message는 읽지 않는다.
+  - earliest: 남아있는 Message 중 가장 오래된 것부터 읽는다.
+  - none: Exception을 발생시킨다.
 
 fetch.min.bytes
-- Fetcher가 record들을 읽어들이는 최소 bytes. Broker는 fetch.min.bytes 이상의 새로운 메시지가 쌓일 때 까지 전송을 하지 않음. 기본은 1
+- Fetcher가 record들을 읽어들이는 최소 bytes. Broker는 fetch.min.bytes 이상의 새로운 메시지가 쌓이거나, fetch.max.wait.ms가 지날 때 까지 전송을 하지 않음. 기본은 1
 
 fetch.max.wait.ms
-- Fetch가 record들을 읽어들이는 최대 대기 시간.
-- poll()은 데이터가 없을 때 기다리는 것이지만, 해당 옵션은 데이터가 있어도 기다린다는 뜻
+- 데이터가 fetch.min.bytes 보다 적을 때, Broker가 응답하지 않고 기다리는 최대 시간. 기본은 500ms
+- poll(Duration)은 Consumer가 데이터를 기다리는 최대 시간이고, 해당 옵션은 Broker가 기다리는 최대 시간이다.
 
 max.partition.fetch.bytes
-- Fetcher가 파티션별 한번에 최대로 가져올 수 있는 bytes
+- Fetcher가 파티션별 한번에 최대로 가져올 수 있는 bytes. 기본은 1MB
 
 max.poll.records
 - poll() 한번에 가져오는 최대 record 갯수. 기본은 500
@@ -369,7 +384,8 @@ isolation.level
 - Transaction으로 보낸 Message를 읽는 기준. 기본은 read_uncommitted이며, read_committed는 commit된 Message만 읽는다.
 
 enable.auto.commit
-- Data를 읽어 온 후, Broker에 바로 commit하지 않고, 정해진 주기 마다 자동으로 Commit을 수행한다.
+- Data를 읽어 온 후, Broker에 바로 commit하지 않고, 정해진 주기(auto.commit.interval.ms, 기본 5초) 마다 자동으로 Commit을 수행한다. 기본은 true
+- 처리를 다른 Thread에 맡기면, 처리가 끝나기 전에 commit되어 유실될 수 있다.
 
 ## Command
 Record 조회
@@ -380,7 +396,7 @@ Record 조회
   - Consumer로 데이터를 읽어들인다.
 - Option
   - --from-beginning
-    - Consumer가 Topic에 처음 접속하여, Message를 가져올 때 offset설정이 없다. 이때 가장 먼저 들어온 offset(earliest)을 가져올지, 가장 마지막으로 들어온 offset부터 가져올지 설정하는 옵션. 이중 가장 earliest의 값을 뜻 한다.
+    - 커밋한 offset이 없을 때, 남아있는 Message 중 가장 오래된 것부터 읽는다(auto.offset.reset=earliest).
 ```
 
 Record 조회(key/value 형태)
@@ -391,11 +407,11 @@ Record 조회(key/value 형태)
   - Consumer로 데이터를 key/value형태로 읽어들인다.
 - Option
   - --from-beginning
-    - Consumer가 Topic에 처음 접속하여, Message를 가져올 때 offset설정이 없다. 이때 가장 먼저 들어온 offset(earliest)을 가져올지, 가장 마지막으로 들어온 offset부터 가져올지 설정하는 옵션. 이중 가장 earliest의 값을 뜻 한다.
+    - 커밋한 offset이 없을 때, 남아있는 Message 중 가장 오래된 것부터 읽는다(auto.offset.reset=earliest).
   - --property print.key=true
-    - console에 key를 노출유무를 기재
+    - console에 key의 노출유무를 기재
   - --property print.value=true
-    - console에 value를 노출유무를 기재
+    - console에 value의 노출유무를 기재
   - --property print.partition=true
     - console에 partition정보 노출유무를 기재
 ```
@@ -417,59 +433,55 @@ public class SimpleConsumer {
     props.setProperty(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
     props.setProperty(ConsumerConfig.GROUP_ID_CONFIG, groupId);
 
+    // Manual Commit을 사용한다. true(기본)이면 commitSync(), commitAsync()를 호출하지 않아도 된다.
+    props.setProperty(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
+
     // KafkaConsumer
     KafkaConsumer<String, String> kafkaConsumer = new KafkaConsumer<String, String>(props);
     kafkaConsumer.subscribe(List.of(topicName));  // 단일, 복수 topic 모두 Collection으로 전달한다
 
-    // ConsumerRecords
-    try {
-      while (true) {
-        ConsumerRecords<String, String> consumerRecords = kafkaConsumer.poll(Duration.ofMillis(1000));  // poll()는 비동기 방식
-        for (ConsumerRecord<String, String> consumerRecord : consumerRecords) {
-          // TODO
-          
-          /**
-           * Commit Sync, Async으로 enable.auto.commit=false일 때만 사용한다. true일 때 하위 코드는 무시해도 괜찮타.
-           */
-          // props 설정 필요
-          props.setProperty(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
-          
-          // Sync 또는 Async
-          try {
-            // Sync
-            kafkaConsumer.commitSync();
-            
-            // Async
-            kafkaConsumer.commitAsync(new OffsetCommitCallback(){
-              @Override
-              public void onComplete(Map<TopicPartition, OffsetAndMetadata> offsets, Exception exception) {
-                  if(exception != null) {
-                      // TODO: error processing
-                  }
-              }
-            });  
-          } catch (CommitFailedException cfe) {
-          }
-        }
-      }
-    } catch (WakeupException we) {
-      // TODO
-    } finally {
-      kafkaConsumer.close();
-    }
-
-    // Main-Thread 종료 시, 별도의 Thread로 KafkaConsumer의 wakeup을 호출
+    // 종료 요청이 오면, 별도의 Thread로 KafkaConsumer의 wakeup을 호출. poll()을 시작하기 전에 등록해야 한다.
     Thread mainThread = Thread.currentThread();
     Runtime.getRuntime().addShutdownHook(new Thread() {
       public void run() {
+        kafkaConsumer.wakeup();  // 대기중인 poll()에서 WakeupException을 발생시킨다.
         try {
-          mainThread.join();  // mainThraed가 완료를 기다린다.
-        } catch (Exception e) {
+          mainThread.join();     // mainThread가 close()까지 완료하기를 기다린다.
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
         }
-
-        kafkaConsumer.wakeup();
       }
     });
+
+    // ConsumerRecords
+    try {
+      while (true) {
+        ConsumerRecords<String, String> consumerRecords = kafkaConsumer.poll(Duration.ofMillis(1000));  // 데이터가 없으면 최대 1초 기다린다. 데이터가 있으면 바로 반환한다.
+        for (ConsumerRecord<String, String> consumerRecord : consumerRecords) {
+          // TODO
+        }
+
+        // poll()로 가져온 전체의 offset을 commit하기 때문에, 모두 처리한 뒤(for문 밖)에 호출한다.
+        kafkaConsumer.commitAsync(new OffsetCommitCallback(){
+          @Override
+          public void onComplete(Map<TopicPartition, OffsetAndMetadata> offsets, Exception exception) {
+            if(exception != null) {
+              // TODO: error processing
+            }
+          }
+        });
+      }
+    } catch (WakeupException we) {
+      // poll()에서 발생하므로, 이전에 가져온 record는 모두 처리된 상태이다. 종료하기 전에는 Sync로 commit한다.
+      try {
+        kafkaConsumer.commitSync();
+      } catch (CommitFailedException cfe) {
+        // TODO: 이미 Rebalance되어 commit할 수 없다.
+      }
+    } finally {
+      // 처리중에 다른 Exception이 발생하면, commit하지 않고 종료하여 다시 처리되도록 한다.
+      kafkaConsumer.close();
+    }
   }
 }
 ```
@@ -478,20 +490,40 @@ public class SimpleConsumer {
 - Consumer Group 내 Consumer의 변화가 있을 때 마다 Rebalancing이 이루어진다.
 - Partition의 할당은 Consumer Group 별로 이루어진다.(다른 [Consumer-Group](Kafka.md#consumer-group)과는 신경쓰지 않는다)
 
-- Partition과 Consumer의 관계
-  - 하나의 Partition은 같은 Consumer Group 내에서 하나의 Consumer에게만 할당된다.
-  - 하나의 Consumer는 여러개의 Partition을 할당받을 수 있다.
-  - 하나의 Consumer Group은 여러개의 Topic을 구독할 수 있다.
-    ```text
-    # Topic: 1개, Partition: 6
-    Consumer 1개: 6
-    Consumer 2개: 3, 3
-    Consumer 4개: 2, 2, 1, 1
-    Consumer 6개: 1, 1, 1, 1, 1, 1
-    Consumer 8개: 1, 1, 1, 1, 1, 1, 0, 0  // 2개는 할당받지 못하고 대기한다
-    ```
-  - Consumer가 Partition 보다 많으면 처리량은 늘지 않는다. 단, 다른 Consumer가 죽었을 때 이어받을 수 있다.
-  - Consumer의 갯수는 서버(Pod) 갯수가 아니라, KafkaConsumer Instance의 갯수이다.
+## Partition과 Consumer의 갯수
+- 하나의 Partition은 같은 Consumer Group 내에서 하나의 Consumer에게만 할당된다.
+- 하나의 Consumer는 여러개의 Partition을 할당받을 수 있다.
+- 하나의 Consumer Group은 여러개의 Topic을 구독할 수 있다.
+
+갯수에 따른 동작
+- Partition > Consumer: 하나의 Consumer가 여러개의 Partition을 처리한다. Consumer를 늘리면 처리량이 늘어난다.
+- Partition = Consumer: 1:1로 할당된다. 해당 Partition 갯수에서 처리량이 최대이다.
+- Partition < Consumer: 남는 Consumer는 할당받지 못하고 대기한다. 처리량은 늘지 않으며, 다른 Consumer가 죽었을 때 이어받는다.
+
+```text
+# Topic: 1개, Partition: 6
+Consumer 1개: 6
+Consumer 2개: 3, 3
+Consumer 4개: 2, 2, 1, 1
+Consumer 6개: 1, 1, 1, 1, 1, 1        // 1:1
+Consumer 8개: 1, 1, 1, 1, 1, 1, 0, 0  // 2개는 대기
+```
+
+### 실무 팁
+- 가장 바쁠 때를 기준으로 1:1이 되도록 Partition 갯수를 정하고, 평소에는 Consumer를 그보다 적게 운영한다.
+  - ex. 평소 Consumer 2개, 최대 6개가 필요하다면 Partition은 6개로 한다.
+- Consumer의 갯수는 Pod 갯수가 아니라, KafkaConsumer Instance의 갯수이다.
+  - Consumer 갯수 = Pod 갯수 * concurrency
+  - ex. Pod 3개, concurrency 2이면 Consumer는 6개이므로, Partition 6개와 1:1이 된다.
+- Consumer 갯수는 Partition 갯수의 약수로 한다. 나누어떨어지지 않으면, 일부 Consumer에게 더 많이 할당된다.
+- Auto Scaling(HPA)을 사용한다면, 최대 Pod 갯수 * concurrency가 Partition 갯수를 넘지 않도록 한다. 넘는 만큼은 대기만 한다.
+- Message가 적고 Consumer를 1개만 운영한다면, Partition은 1개로 충분하다. Topic 전체의 순서도 보장된다.
+- 장애 대비를 위해 Partition을 늘릴 필요는 없다. 장애 대비는 replication-factor의 역할이다.
+- LAG이 계속 증가하면, 아래의 순서로 확인한다.
+  1. 한 건의 처리시간을 줄일 수 있는지 확인한다(ex. DB 조회, 외부 API 호출을 묶어서 처리).
+  2. 특정 Partition에만 LAG이 쌓이는지 확인한다. 이 경우 key가 몰린 것이므로, Consumer를 늘려도 해결되지 않는다.
+  3. Partition 갯수까지 Consumer를 늘린다.
+  4. 그래도 부족하면 Partition을 늘린다. 단, 다시 줄일 수 없고 key의 순서가 섞일 수 있다([Partition 갯수](Kafka.md#partition-갯수)).
 
 ## Rebalance
 Partition과 Consumer간 연결을 다시한다.
@@ -504,7 +536,8 @@ Partition과 Consumer간 연결을 다시한다.
 
 - Consumer Rebalancing Protocol
   - Eager Mode
-    - 모든 파티션의 할당을 취소하고 [파티션 할당 전략](Kafka.md#파티션-할당-전략partition-assignment-strategy) 전략에 따라 재할당
+    - 모든 파티션의 할당을 취소하고 [파티션 할당 전략](Kafka.md#파티션-할당-전략partition-assignment-strategy-1)에 따라 재할당
+    - 재할당이 끝날 때 까지, Consumer Group 전체의 처리가 멈춘다(Stop The World).
   - Incremental Cooperative Mode
     - 대상이 되는 Consumer들에 대해, 파티션에 따라 점진적으로 Consumer를 할당하면서 Rebalance를 수행
 
@@ -516,16 +549,14 @@ Partition과 Consumer간 연결을 다시한다.
 ### Rebalance 주의사항
 - 처리는 했지만 commit하지 못한 Message는, 새로 할당받은 Consumer가 다시 읽는다. 즉, 중복 처리될 수 있다.
 - max.poll.interval.ms를 넘겨 제외된 Consumer가 살아있다면, 새로운 Consumer와 잠시 동안 같은 Message를 처리할 수 있다([Stale Write](Kafka.md#trouble-shooting)).
-- K8S에서 배포할 때
-  - RollingUpdate: 새로운 Pod이 먼저 뜨고 기존 Pod이 내려가면서, Rebalance가 여러번 이루어진다.
-  - Recreate: 기존 Pod이 모두 내려간 뒤 새로운 Pod이 뜬다. 두 버전이 함께 처리하지 않지만, 그동안 처리가 멈춘다.
+- 배포할 때마다 Rebalance가 이루어진다([Consumer 배포 전략](Kafka.md#consumer-배포-전략recreate-rollingupdate)).
 
 ## 파티션 할당 전략(Partition Assignment Strategy)
 하나의 Consumer Group 내, 여러 Consumer들에게 Topic Partition을 어떻게 나눠줄지 결정하는 방식
-Consumer Group의 Rebalance 시점에서 중요한 역활을 한다.
+Consumer Group의 Rebalance 시점에서 중요한 역할을 한다.
 
 - Strategy
-  - (Eager)RangeAssignor: 각 Consumer는 연속적인 범위의 Partition을 받음
+  - (Eager)RangeAssignor: Topic 별로, 각 Consumer는 연속적인 범위의 Partition을 받음. Topic이 여러개이면 앞쪽 Consumer에게 몰릴 수 있다.
     ```text
     # Topic: 1개, Partition: 6, Consumer: 2
     Consumer 1: Partition 0,1,2
@@ -539,11 +570,10 @@ Consumer Group의 Rebalance 시점에서 중요한 역활을 한다.
     Consumer 2: Partition 1,3,5
     ```
     
-  - (Eager)StickyAssignor(Kafka 2.4+)
-    - 기본적으로는 RoundRobin 방식을 사용한다
-    - 기존 할당을 참고하지만, 파티션을 전부 반납하고 새로 할당
-    - 단, 문제가 없는 Consumer는 기존의 연결 정보를 기억하여 최대한 동일하게 하되, Rebalance에 대상이 되는 Consumer들에 대해, 파티션에 따라 점진적으로 Consumer를 할당하면서 Rebalance를 수행.
-    - **Rebalace Protocol의 Incremental Cooperative는 Partition을 아예 끊지 않고, 점진적으로 수행되는 반면, 파티션 할당전랴게서 말하는 Sticky는 일단 모든 Partition 연결을 끊고 점진적으로 재연결 한다는데 의미가 있다**
+  - (Eager)StickyAssignor(Kafka 0.11+)
+    - 최대한 균등하게 분배하면서, 기존 할당을 최대한 유지한다.
+    - 단, Eager Mode이므로 파티션을 전부 반납한 뒤에 다시 할당받는다.
+    - **Rebalance Protocol의 Incremental Cooperative는 옮겨야 하는 Partition만 끊고 점진적으로 수행되는 반면, 파티션 할당 전략에서 말하는 Sticky는 일단 모든 Partition 연결을 끊고, 가능한 기존과 동일하게 재연결 한다는데 의미가 있다**
   
   > Kafka Client의 Default는 RangeAssignor, CooperativeStickyAssignor이며, 이 중 RangeAssignor를 우선 사용한다. Spring for Apache Kafka도 별도로 설정하지 않으면 이를 따른다.
   > 
@@ -554,6 +584,45 @@ Consumer Group의 Rebalance 시점에서 중요한 역활을 한다.
   - (Incremental Cooperative)CooperativeStickyAssignor: (Kafka 2.4+)
     - 대상이 되는 Consumer들에 대해, 파티션에 따라 점진적으로 Consumer를 할당하면서 Rebalance를 수행
     - 기존 할당을 최대한 유지하면서 필요한 파티션만 재연결
+
+## Consumer 배포 전략(Recreate, RollingUpdate)
+K8S의 Deployment로 Consumer를 배포할 때, 기존 Pod을 새로운 Pod으로 교체하는 방식
+
+- RollingUpdate(기본)
+  - 새로운 Pod을 띄우고, 준비가 되면 기존 Pod을 내린다.
+  - 처리가 완전히 멈추지 않는다. 단, 기존 버전과 새로운 버전이 동시에 처리하며, Pod이 뜨고 내려갈 때마다 Rebalance가 이루어진다.
+- Recreate
+  - 기존 Pod을 모두 내린 뒤에, 새로운 Pod을 띄운다.
+  - 두 버전이 동시에 처리하지 않는다. 단, 새로운 Pod이 뜰 때까지 처리가 멈춘다.
+  - 멈춘 동안의 Message는 유실되지 않고 Topic에 쌓이며, 새로운 Pod이 마지막으로 commit한 offset 부터 이어서 처리한다.
+
+```text
+# Pod: 1개, Partition: 2개(P0, P1)
+RollingUpdate: [old: P0, P1] -> [old: P0][new: P1] -> [new: P0, P1]
+Recreate:      [old: P0, P1] -> [Pod 없음]          -> [new: P0, P1]
+```
+
+- 선택 기준
+  - Recreate
+    - 기존 버전과 새로운 버전이 동시에 처리하면 안되는 경우
+    - 같은 Application에서 Scheduler가 함께 동작하여, Pod이 2개가 되면 작업이 두번 실행되는 경우
+    - 잠시 처리가 지연되어도 괜찮은 경우
+  - RollingUpdate
+    - 처리가 멈추면 안되는 경우
+    - Pod이 여러개라서, Recreate로 멈추는 시간이 부담되는 경우
+
+```yaml
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+```
+
+- 주의사항
+  - 종료할 때 KafkaConsumer.close()를 호출해야, Consumer Group에서 바로 빠지고 다른 Consumer가 이어받는다. 호출하지 못하면 session.timeout.ms(기본 45초)가 지나야 Rebalance가 이루어진다.
+  - terminationGracePeriodSeconds(기본 30초)내에 종료하지 못하면, 처리중이더라도 강제로 종료된다. commit하지 못한 Message는 다시 처리된다.
+  - Recreate는 새로운 버전을 배포할 때만 순서를 보장한다. Pod을 직접 삭제하면, 기존 Pod이 완전히 종료되기 전에 새로운 Pod이 뜰 수 있다.
+  - RollingUpdate의 Rebalance를 줄이려면, CooperativeStickyAssignor 또는 [Static Group Membership](Kafka.md#consumer-static-group-membership)을 사용한다.
 
 ## Command
 ```console
@@ -569,7 +638,8 @@ Consumer Group의 Rebalance 시점에서 중요한 역활을 한다.
 - Command
   - Consumer의 특정 group의 상세정보를 조회한다.
 - Option
-  - consumer-group-sample
+  - --group
+    - 조회할 consumer group의 이름(consumer-group-sample)을 기재한다.
 ```
 
 - Result
@@ -591,31 +661,31 @@ Consumer Group의 Rebalance 시점에서 중요한 역활을 한다.
 ```
 
 # Consumer Static Group Membership
-- Consumer Group 내의 Consumer들에게 고정된 id를 부여
-- Consumer 별로 Consumer Group 최초 조인 시, 할당된 파티션을 그대로 유지하고 Consumer가 shtudown되어도, sesstion.timeout.ms내에 재 기동되면 rebalance가 수행되지 않고 기존에 파티션이 재할당 된다.
+- Consumer Group 내의 Consumer들에게 고정된 id(group.instance.id)를 부여
+- Consumer 별로 Consumer Group 최초 조인 시, 할당된 파티션을 그대로 유지하고 Consumer가 shutdown되어도, session.timeout.ms내에 재 기동되면 rebalance가 수행되지 않고 기존의 파티션이 재할당 된다.
 
 # Config
 - [Server Lv] Broker와 Topic Lv Config
   - Broker Config는 base가 되는 config이며, Topic별로 설정하고 싶을 때, Topic의 config에서 override할 수 있다.
-- [Clinet Lv] Producer와 Consumer Lv Config
+- [Client Lv] Producer와 Consumer Lv Config
 
 ## Command
 ```console
-[root@kafka-user ~]# kafka-configs -bootstrap-server [hostip:port] --entity-type [brokers/topics] --entity-name [broker id/topic name] --all --describe
+[root@kafka-user ~]# kafka-configs --bootstrap-server [hostip:port] --entity-type [brokers/topics] --entity-name [broker id/topic name] --all --describe
 --------------------------------------
 - Command
   - Config 값 확인
 ```
 
 ```console
-[root@kafka-user ~]# kafka-configs -bootstrap-server [hostip:port] --entity-type [brokers/topics] --entity-name [broker id/topic name] --alter --add-config property명=value
+[root@kafka-user ~]# kafka-configs --bootstrap-server [hostip:port] --entity-type [brokers/topics] --entity-name [broker id/topic name] --alter --add-config property명=value
 --------------------------------------
 - Command
   - Config 값 설정
 ```
 
 ```console
-[root@kafka-user ~]# kafka-configs -bootstrap-server [hostip:port] --entity-type [brokers/topics] --entity-name [broker id/topic name] --alter --delete-config property명
+[root@kafka-user ~]# kafka-configs --bootstrap-server [hostip:port] --entity-type [brokers/topics] --entity-name [broker id/topic name] --alter --delete-config property명
 --------------------------------------
 - Command
   - Config 값 Unset
@@ -624,9 +694,9 @@ Consumer Group의 Rebalance 시점에서 중요한 역활을 한다.
 # Zookeeper(사육사)
 분산 시스템간의 정보를 신속하게 공유하기 위한 Coordinator System
 
-- Zookeeper 의 역활
+- Zookeeper 의 역할
   - Kafka Cluster 내, 개별 Broker의 상태 정보를 관리하며, 분산 시스템에서 Controller Broker를 선출한다. 가장 먼저 들어온 Broker가 선출된다..
-    - Controller Broker는 여러 Broker들 사이에서 Partition Leader를 선출하는 것이다.
+    - Controller Broker는 여러 Broker들 사이에서 Partition Leader를 선출하는 역할을 한다.
   - 개별 Broker간 상태 정보의 동기화를 위한 복잡한 Lock 관리 기능을 제공
   - 간편한 디렉토리 구조 기반의 Z Node를 활용
     - Z Node는 Broker들의 중요 정보를 담는다.
@@ -635,7 +705,7 @@ Consumer Group의 Rebalance 시점에서 중요한 역활을 한다.
 
 ## Option
 zookeeper.session.timeout.ms
-- 지정돈 시간내에 HeartBeat를 받지 못하면, 해당 Broker를 삭제하고, Controller Broker에게 이 사실을 알린다.
+- 지정된 시간내에 HeartBeat를 받지 못하면, 해당 Broker를 삭제하고, Controller Broker에게 이 사실을 알린다.
 
 ## KRaft
 Zookeeper 없이 Kafka 스스로 metadata를 관리하는 방식
@@ -652,7 +722,7 @@ Duplicate Read
 
 Read Loss
 - Consumer 1이 처리전에 OffsetCommitRequest을 요청하고, Exception이 발생할 때, Read Loss가 이뤄질 수 있다.
-  - Application Level에서 Validation을 resolve 할 수 있다.
+  - 처리를 완료한 뒤에 commit하여 resolve 할 수 있다.
 
 Stale Write
 - Consumer 1이 DB에서 값을 읽고 저장하기 전에 오래 멈추면, Partition은 Consumer 2에게 할당된다. Consumer 2가 새로운 값을 저장한 뒤 Consumer 1이 깨어나면, 옛 값으로 덮어쓸 수 있다.
@@ -673,7 +743,7 @@ Publish Loss
 # Logging
 ## Segment
 Kafka의 Log Message는 실제로는 segment에 저장이 된다.
-일정 segment가 되면, 새로운 segment를 만들고 저장한다.
+segment가 일정 크기(segment.bytes)나 시간(segment.ms)이 되면, 새로운 segment를 만들고 저장한다.
 
 ## Retention
 Consumer가 읽었더라도 Message는 삭제되지 않으며, 보관 정책에 따라 segment 단위로 삭제된다.
@@ -756,15 +826,15 @@ DB 변경과 Message 전송을 하나의 Transaction으로 묶을 수 없는 문
 - Request-Reply Pattern
 Kafka 기반의 비동기 메시징 환경에서 일종의 동기식 통신 흐름을 구현하려는 방식
 ```text
-Producer -> Topic ┐
-                  └-> Consumer
-                    ┌
-Consumer <- Topic <-┘
+요청하는 쪽(Producer) -- Request --> Request Topic --> 응답하는 쪽(Consumer)
+요청하는 쪽(Consumer) <-- Reply Topic <-- Response -- 응답하는 쪽(Producer)
 ```
 
   - Kafka는 본래 양방향 통신을 지원하지 않기 때문에, Reply Topic을 별도로 구성해야 한다. 
-  - Consumer는 KafkaTemplate.sendAndReceive()를 사용하여 구현할 수 있다.
+  - 요청하는 쪽은 ReplyingKafkaTemplate.sendAndReceive(), 응답하는 쪽은 @SendTo를 사용하여 구현할 수 있다.
+  - CorrelationId Header로 어떤 요청에 대한 응답인지 구분한다.
   ```java
+  @Configuration
   public class KafkaConfigurer {
     @Bean
     public ReplyingKafkaTemplate<String, Request, Response> replyingKafkaTemplate(
@@ -777,10 +847,12 @@ Consumer <- Topic <-┘
     public ConcurrentMessageListenerContainer<String, Response> repliesContainer(
             ConsumerFactory<String, Response> cf) {
         ContainerProperties containerProperties = new ContainerProperties("reply-topic");
+        containerProperties.setGroupId("reply-group");
         return new ConcurrentMessageListenerContainer<>(cf, containerProperties);
     }
   }
 
+  @Service
   public class SimpleService {
     @Autowired
     private ReplyingKafkaTemplate<String, Request, Response> replyingKafkaTemplate;
@@ -796,6 +868,7 @@ Consumer <- Topic <-┘
     }
   }
   
+  @Component
   public class SimpleConsumer {
     @KafkaListener(topics = "request-topic")
     @SendTo("reply-topic") // 자동으로 응답을 해당 토픽으로 전송
